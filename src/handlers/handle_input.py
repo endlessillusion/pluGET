@@ -96,14 +96,14 @@ def handle_input(
                     case "serverjar":
                         update_installed_server_jar(input_parameter)
                     case _:
-                        update_installed_plugins(input_selected_object, no_confirmation)
+                        update_installed_plugins(input_selected_object, no_confirmation, interactive_mode=not arguments_from_console)
 
             case "check":
                 match input_selected_object:
                     case "serverjar":
                         check_update_available_installed_server_jar()
                     case _:
-                        check_installed_plugins(input_selected_object, input_parameter)
+                        check_installed_plugins(input_selected_object, input_parameter, interactive_mode=not arguments_from_console)
 
             case "search":
                 search_specific_plugin_spiget(input_selected_object)

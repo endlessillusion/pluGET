@@ -49,12 +49,13 @@ def sftp_show_plugins(sftp) -> None:
     return None
 
 
-def sftp_upload_file(sftp, path_item) -> None:
+def sftp_upload_file(sftp, path_item, relative_path="") -> None:
     """
     Uploads a file to the set folder from the config file
 
     :param sftp: sftp connection
     :param path_item: The upload path with the item name
+    :param relative_path: The optional relative path to upload the item into
 
     :returns: None
     """
@@ -63,6 +64,15 @@ def sftp_upload_file(sftp, path_item) -> None:
         path_upload_folder = config_values.remote_path_to_seperate_download_path
     else:
         path_upload_folder = config_values.remote_plugin_folder_on_server
+        if relative_path:
+            # We only append relative_path if we are not using a separate download path,
+            # or if we want to preserve nested structure in the separate download path too.
+            # Let's preserve nested structure in both cases for consistency.
+            pass
+            
+    if relative_path:
+        path_upload_folder = f"{path_upload_folder}/{os.path.dirname(relative_path)}".rstrip('/')
+
     try:
         sftp.chdir(path_upload_folder)
         sftp.put(path_item)
@@ -111,16 +121,27 @@ def sftp_list_all(sftp):
     :return: List of plugins in plugin folder
     """
     config_values = config_value()
+    installed_plugins = []
     try:
-        sftp.chdir(config_values.remote_plugin_folder_on_server)
-        installed_plugins = sftp.listdir()
+        base_dir = config_values.remote_plugin_folder_on_server
+        sftp.chdir(base_dir)
+        
+        def fcb(filepath):
+            rel_path = os.path.relpath(filepath, start=base_dir)
+            if rel_path.endswith('.jar'):
+                installed_plugins.append(rel_path.replace("\\", "/"))
+        
+        def dcb(dirpath): pass
+        def ucb(unkpath): pass
+        
+        sftp.walktree(base_dir, fcb, dcb, ucb, recurse=True)
+        return installed_plugins
     except FileNotFoundError:
         rich_print_error("Error: [SFTP]: The 'plugins' folder couldn't be found on the remote host!")
-
-    try:
-        return installed_plugins
+        return None
     except UnboundLocalError:
         rich_print_error("Error: [SFTP]: No plugins were found.")
+        return None
 
 
 def sftp_list_files_in_server_root(sftp):
@@ -154,6 +175,11 @@ def sftp_download_file(sftp, file) -> None:
     sftp.cwd(config_values.remote_plugin_folder_on_server)
     current_directory = os.getcwd()
     os.chdir('TempSFTPFolder')
+    
+    local_dir = os.path.dirname(file)
+    if local_dir and not os.path.exists(local_dir):
+        os.makedirs(local_dir, exist_ok=True)
+        
     sftp.get(file)
     sftp.close()
     os.chdir(current_directory)

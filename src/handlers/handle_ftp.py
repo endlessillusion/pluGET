@@ -40,12 +40,13 @@ def ftp_show_plugins(ftp) -> None:
     return None
 
 
-def ftp_upload_file(ftp, path_item) -> None:
+def ftp_upload_file(ftp, path_item, relative_path="") -> None:
     """
     Uploads a file to the ftp server
 
     :param ftp: ftp connection
     :param path_item: Name of the item which should be uploaded
+    :param relative_path: The optional relative path to upload the item into
 
     :returns: None
     """
@@ -54,14 +55,30 @@ def ftp_upload_file(ftp, path_item) -> None:
         path_upload_folder = config_values.remote_path_to_seperate_download_path
     else:
         path_upload_folder = config_values.remote_plugin_folder_on_server
+
+    if relative_path:
+        path_upload_folder = f"{path_upload_folder}/{os.path.dirname(relative_path)}".rstrip('/')
+
     try:
+        # Create directories if they don't exist (basic approach)
+        dirs = path_upload_folder.split('/')
+        current = ""
+        for d in dirs:
+            if not d: continue
+            current += f"/{d}"
+            try:
+                ftp.cwd(current)
+            except:
+                ftp.mkd(current)
+                ftp.cwd(current)
+                
         ftp.cwd(path_upload_folder)
         path_item = os.path.relpath(path_item, 'TempSFTPFolder/')
         path_item = str(path_item)
         current_directory = os.getcwd()
         os.chdir('TempSFTPFolder')
         with open (path_item, 'rb') as plugin_file:
-            ftp.storbinary('STOR '+ str(path_item), plugin_file)
+            ftp.storbinary('STOR '+ str(os.path.basename(path_item)), plugin_file)
     except FileNotFoundError:
         rich_print_error("Error: [FTP]: The 'plugins' folder couldn't be found on the remote host!")
         rich_print_error("Error: [FTP]: Aborting uploading.")
@@ -104,16 +121,42 @@ def ftp_list_all(ftp):
     :returns: List of all plugins in plugin folder
     """
     config_values = config_value()
-    try:
-        ftp.cwd(config_values.remote_plugin_folder_on_server)
-        installed_plugins = ftp.nlst()
-    except FileNotFoundError:
-        rich_print_error("Error: [FTP]: The 'plugins' folder couldn't be found on the remote host!")
+    base_dir = config_values.remote_plugin_folder_on_server
+    installed_plugins = []
+    
+    def walk_ftp(current_dir):
+        try:
+            ftp.cwd(current_dir)
+            items = []
+            ftp.retrlines('LIST', items.append)
+            for item in items:
+                parts = item.split()
+                if len(parts) < 9: continue
+                name = " ".join(parts[8:])
+                if name in ('.', '..'): continue
+                
+                is_dir = item.startswith('d')
+                path = f"{current_dir}/{name}" if current_dir != '.' else name
+                
+                if is_dir:
+                    walk_ftp(path)
+                elif name.endswith('.jar'):
+                    # Calculate relative path
+                    rel_path = path.replace(base_dir + "/", "", 1)
+                    if rel_path.startswith(base_dir):
+                        rel_path = rel_path[len(base_dir):].lstrip('/')
+                    installed_plugins.append(rel_path)
+            ftp.cwd(current_dir) # return back
+        except Exception:
+            pass
 
     try:
+        ftp.cwd(base_dir)
+        walk_ftp(base_dir)
         return installed_plugins
-    except UnboundLocalError:
-        rich_print_error("Error: [FTP]: No plugins were found.")
+    except FileNotFoundError:
+        rich_print_error("Error: [FTP]: The 'plugins' folder couldn't be found on the remote host!")
+        return None
 
 
 def ftp_list_files_in_server_root(ftp):
@@ -148,6 +191,11 @@ def ftp_download_file(ftp, path_download, file) -> None:
     """
     config_values = config_value()
     ftp.cwd(config_values.remote_plugin_folder_on_server)
+    
+    local_dir = os.path.dirname(path_download)
+    if local_dir and not os.path.exists(local_dir):
+        os.makedirs(local_dir, exist_ok=True)
+        
     filedata = open(path_download,'wb')
     ftp.retrbinary('RETR '+file, filedata.write)
     filedata.close()

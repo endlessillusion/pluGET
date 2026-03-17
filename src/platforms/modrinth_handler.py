@@ -2,6 +2,7 @@
 Handles Modrinth plugin checking, downloading and updating
 """
 
+import os
 import re
 from pathlib import Path
 
@@ -118,13 +119,14 @@ def get_modrinth_download_url(project_id: str, featured_only: bool = False, vers
     return files[0]["url"], files[0]["filename"]
 
 
-def download_modrinth_plugin(project_id: str, featured_only: bool = False, version_type: str = None) -> None:
+def download_modrinth_plugin(project_id: str, featured_only: bool = False, version_type: str = None, relative_path: str = "") -> None:
     """
     Downloads the latest plugin version from Modrinth
     
     :param project_id: Modrinth project ID or slug
     :param featured_only: Only consider featured versions  
     :param version_type: Filter by version type (release, beta, alpha)
+    :param relative_path: Optional nested directory path
     :returns: None
     """
     config_values = config_value()
@@ -148,7 +150,11 @@ def download_modrinth_plugin(project_id: str, featured_only: bool = False, versi
     if config_values.connection != "local":
         download_path = create_temp_plugin_folder()
     else:
-        download_path = get_download_path(config_values)
+        base_path = get_download_path(config_values)
+        download_path = Path(f"{base_path}/{relative_path}") if relative_path else Path(base_path)
+        if not os.path.exists(download_path):
+            os.makedirs(download_path, exist_ok=True)
+            
     # Use original filename if available, otherwise construct one
     if filename:
         plugin_download_name = filename
@@ -158,17 +164,21 @@ def download_modrinth_plugin(project_id: str, featured_only: bool = False, versi
     download_plugin_path = Path(f"{download_path}/{plugin_download_name}")
     
     # Use existing download infrastructure but with Modrinth URL
-    _download_modrinth_file(download_url, download_plugin_path)
+    _download_modrinth_file(download_url, download_plugin_path, relative_path)
     
+    if config_values.connection != "local":
+        remove_temp_plugin_folder()
+        
     return None
 
 
-def _download_modrinth_file(url: str, download_path: Path) -> None:
+def _download_modrinth_file(url: str, download_path: Path, relative_path: str = "") -> None:
     """
     Downloads a file from Modrinth - similar to GitHub download function
     
     :param url: Modrinth file download URL
     :param download_path: Path where to save the file
+    :param relative_path: Optional nested directory path
     :returns: None
     """
     import os
@@ -243,10 +253,10 @@ def _download_modrinth_file(url: str, download_path: Path) -> None:
     # Handle SFTP/FTP upload same as existing implementations
     if config_values.connection == "sftp":
         sftp_session = sftp_create_connection()
-        sftp_upload_file(sftp_session, download_path)
+        sftp_upload_file(sftp_session, download_path, relative_path)
     elif config_values.connection == "ftp":
         ftp_session = ftp_create_connection()
-        ftp_upload_file(ftp_session, download_path)
+        ftp_upload_file(ftp_session, download_path, relative_path)
 
     # remove temp plugin folder if plugin was downloaded from sftp/ftp server
     if config_values.connection != "local":

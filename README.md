@@ -294,6 +294,12 @@ Example direct command line call:
 py pluget.py check all
 ```
 
+You can also specify a custom configuration file path using the `--config` (or `-c`) argument:
+
+```shell
+py pluget.py --config my_custom_config.yaml check all
+```
+
 ## ⚙️ Developement
 
 Contributions are very welcome!  

@@ -2,6 +2,7 @@
 Handles GitHub plugin checking, downloading and updating
 """
 
+import os
 import re
 from pathlib import Path
 
@@ -46,52 +47,67 @@ def get_latest_github_release(github_repo: str) -> dict:
 
 def get_github_plugin_version(github_repo: str) -> str:
     """
-    Gets the latest plugin version from GitHub releases
+    Gets the latest plugin version from GitHub releases, or tags as fallback
     
     :param github_repo: Repository path in format 'owner/repo'
     :returns: Latest version string or None if failed
     """
     release_data = get_latest_github_release(github_repo)
-    if release_data is None:
-        return None
+    version = None
+    if release_data:
+        version = release_data.get("tag_name", "")
+    
+    if not version:
+        # Fallback to tags
+        url = f"https://api.github.com/repos/{github_repo}/tags"
+        tags = api_do_request(url)
+        if tags and isinstance(tags, list) and len(tags) > 0:
+            version = tags[0].get("name", "")
+            
+    if version:
+        # Remove 'v' prefix if present (e.g., 'v1.0.0' -> '1.0.0')
+        version = re.sub(r'^v', '', version)
+        return version
         
-    version = release_data.get("tag_name", "")
-    # Remove 'v' prefix if present (e.g., 'v1.0.0' -> '1.0.0')
-    version = re.sub(r'^v', '', version)
-    return version
+    return None
 
 
 def get_github_download_url(github_repo: str) -> str:
     """
-    Gets the download URL for the latest GitHub release
+    Gets the download URL for the latest GitHub release, or tag zipball as fallback
     
     :param github_repo: Repository path in format 'owner/repo'
     :returns: Download URL or None if failed
     """
     release_data = get_latest_github_release(github_repo)
-    if release_data is None:
-        return None
+    if release_data:
+        assets = release_data.get("assets", [])
+        # Look for .jar file first
+        for asset in assets:
+            if asset["name"].endswith(".jar"):
+                return asset["browser_download_url"]
         
-    assets = release_data.get("assets", [])
-    if not assets:
-        rich_print_error(f"Error: No assets found in latest release for '{github_repo}'!")
-        return None
+        # If assets exist but no .jar, return first asset
+        if assets:
+            return assets[0]["browser_download_url"]
     
-    # Look for .jar file first
-    for asset in assets:
-        if asset["name"].endswith(".jar"):
-            return asset["browser_download_url"]
-    
-    # If no .jar found, return first asset
-    return assets[0]["browser_download_url"]
+    # Fallback to tags if no release or no assets
+    url = f"https://api.github.com/repos/{github_repo}/tags"
+    tags = api_do_request(url)
+    if tags and isinstance(tags, list) and len(tags) > 0:
+        return tags[0].get("zipball_url")
+        
+    rich_print_error(f"Error: No releases or tags found for '{github_repo}'!")
+    return None
 
 
-def download_github_plugin(github_repo: str, plugin_name: str = None) -> None:
+def download_github_plugin(github_repo: str, plugin_name: str = None, relative_path: str = "") -> None:
     """
     Downloads the latest plugin version from GitHub releases
     
     :param github_repo: Repository path in format 'owner/repo'
     :param plugin_name: Optional plugin name override
+    :param relative_path: Optional nested directory path
     :returns: None
     """
     config_values = config_value()
@@ -112,22 +128,30 @@ def download_github_plugin(github_repo: str, plugin_name: str = None) -> None:
     if config_values.connection != "local":
         download_path = create_temp_plugin_folder()
     else:
-        download_path = get_download_path(config_values)
+        base_path = get_download_path(config_values)
+        download_path = Path(f"{base_path}/{relative_path}") if relative_path else Path(base_path)
+        if not os.path.exists(download_path):
+            os.makedirs(download_path, exist_ok=True)
+            
     plugin_download_name = f"{plugin_name}-{version}.jar"
     download_plugin_path = Path(f"{download_path}/{plugin_download_name}")
     
     # Use existing download infrastructure but with GitHub URL
-    _download_github_file(download_url, download_plugin_path)
+    _download_github_file(download_url, download_plugin_path, relative_path)
     
+    if config_values.connection != "local":
+        remove_temp_plugin_folder()
+        
     return None
 
 
-def _download_github_file(url: str, download_path: Path) -> None:
+def _download_github_file(url: str, download_path: Path, relative_path: str = "") -> None:
     """
     Downloads a file from GitHub releases - similar to download_specific_plugin_version_spiget
     
     :param url: GitHub asset download URL  
     :param download_path: Path where to save the file
+    :param relative_path: Optional relative path for nested plugins
     :returns: None
     """
     import os
@@ -202,10 +226,10 @@ def _download_github_file(url: str, download_path: Path) -> None:
     # Handle SFTP/FTP upload same as existing implementation
     if config_values.connection == "sftp":
         sftp_session = sftp_create_connection()
-        sftp_upload_file(sftp_session, download_path)
+        sftp_upload_file(sftp_session, download_path, relative_path)
     elif config_values.connection == "ftp":
         ftp_session = ftp_create_connection()
-        ftp_upload_file(ftp_session, download_path)
+        ftp_upload_file(ftp_session, download_path, relative_path)
 
     # remove temp plugin folder if plugin was downloaded from sftp/ftp server
     if config_values.connection != "local":

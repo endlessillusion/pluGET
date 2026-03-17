@@ -161,9 +161,26 @@ def api_do_request(url: str) -> Optional[Union[Dict[str, Any], List[Any]]]:
         Optional[Union[Dict[str, Any], List[Any]]]: Parsed JSON data (list or dict)
         or None if the request failed.
     """
+    config_values = ConfigValue.get_instance()
     webrequest_header = {"user-agent": "pluGET/1.0"}
+    
+    # Add GitHub authentication if token is available
+    if "api.github.com" in url and config_values.github_token:
+        webrequest_header["Authorization"] = f"token {config_values.github_token}"
+
     try:
         response = requests.get(url, headers=webrequest_header, timeout=10)
+        
+        # Check for GitHub Rate Limiting
+        if response.status_code == 403 and "api.github.com" in url:
+            if response.headers.get("X-RateLimit-Remaining") == "0":
+                rich_print_error("Error: GitHub API rate limit exceeded!")
+                if not config_values.github_token:
+                    rich_print_error("Suggestion: Add a GitHub Personal Access Token to your 'pluGET_config.yaml'")
+                    rich_print_error("            to increase your rate limit from 60 to 5,000 requests per hour.")
+                    rich_print_error("            Create one at: https://github.com/settings/tokens (no scopes required)")
+                return None
+
         response.raise_for_status()
     except requests.exceptions.RequestException as e:
         rich_print_error(f"Error: Couldn't create webrequest: {e}")

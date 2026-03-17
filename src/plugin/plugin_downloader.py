@@ -95,7 +95,7 @@ def get_download_path(config_values) -> str:
                     return config_values.remote_plugin_folder_on_server
 
 
-def download_specific_plugin_version_spiget(plugin_id, download_path, version_id="latest") -> None:
+def download_specific_plugin_version_spiget(plugin_id, download_path, version_id="latest", relative_path="") -> None:
     """
     Download a specific plugin
     """
@@ -158,16 +158,16 @@ def download_specific_plugin_version_spiget(plugin_id, download_path, version_id
 
     if config_values.connection == "sftp":
         sftp_session = sftp_create_connection()
-        sftp_upload_file(sftp_session, download_path)
+        sftp_upload_file(sftp_session, download_path, relative_path)
 
     elif config_values.connection == "ftp":
         ftp_session = ftp_create_connection()
-        ftp_upload_file(ftp_session, download_path)
+        ftp_upload_file(ftp_session, download_path, relative_path)
 
     return None
 
 
-def get_specific_plugin_spiget(plugin_id, plugin_version="latest") -> None:
+def get_specific_plugin_spiget(plugin_id, plugin_version="latest", relative_path="") -> None:
     """
     Gets the specific plugin and calls the download function
     """
@@ -176,7 +176,10 @@ def get_specific_plugin_spiget(plugin_id, plugin_version="latest") -> None:
     if config_values.connection != "local":
         download_path = create_temp_plugin_folder()
     else:
-        download_path = get_download_path(config_values)
+        base_path = get_download_path(config_values)
+        download_path = Path(f"{base_path}/{relative_path}") if relative_path else base_path
+        if not os.path.exists(download_path):
+            os.makedirs(download_path, exist_ok=True)
 
     url = f"https://api.spiget.org/v2/resources/{plugin_id}"
     plugin_details = api_do_request(url)
@@ -200,7 +203,7 @@ def get_specific_plugin_spiget(plugin_id, plugin_version="latest") -> None:
     # set the plugin_version_id to None if a specific version wasn't given as parameter
     if plugin_version == "latest" or plugin_version is None:
         plugin_version_id = None
-    download_specific_plugin_version_spiget(plugin_id, download_plugin_path, plugin_version_id)
+    download_specific_plugin_version_spiget(plugin_id, download_plugin_path, plugin_version_id, relative_path)
 
     if config_values.connection != "local":
         remove_temp_plugin_folder()
@@ -257,3 +260,98 @@ def search_specific_plugin_spiget(plugin_name) -> None:
     selected_plugin_name = handle_regex_plugin_name(plugin_search_results[plugin_selected]["name"])
     rich_console.print(f"\n [not bold][bright_white]● [bright_magenta]{selected_plugin_name} [bright_green]latest")
     get_specific_plugin_spiget(plugin_selected_id)
+
+
+def download_custom_plugin(url: str, plugin_name: str, relative_path: str = "") -> None:
+    """
+    Downloads a plugin from a custom direct URL.
+    """
+    import os
+    import requests
+    from zipfile import ZipFile
+    from pathlib import Path
+    from rich.console import Console
+    from rich.progress import Progress
+    from src.utils.console_output import rich_print_error
+    from src.utils.utilities import convert_file_size_down, create_temp_plugin_folder, remove_temp_plugin_folder, get_download_path
+    from src.handlers.handle_config import config_value
+    from src.handlers.handle_sftp import sftp_create_connection, sftp_upload_file
+    from src.handlers.handle_ftp import ftp_create_connection, ftp_upload_file
+
+    config_values = config_value()
+    if config_values.connection != "local":
+        download_path = create_temp_plugin_folder()
+    else:
+        base_path = get_download_path(config_values)
+        download_path = Path(f"{base_path}/{relative_path}") if relative_path else Path(base_path)
+        if not os.path.exists(download_path):
+            os.makedirs(download_path, exist_ok=True)
+            
+    plugin_download_name = f"{plugin_name}.jar"
+    download_plugin_path = Path(f"{download_path}/{plugin_download_name}")
+
+    with Progress(transient=True) as progress:
+        header = {'user-agent': 'pluGET/1.0'}
+        try:
+            r = requests.get(url, headers=header, stream=True, timeout=15)
+            r.raise_for_status()
+        except requests.exceptions.RequestException as e:
+            rich_print_error(f"Error downloading custom plugin: {e}")
+            return None
+            
+        try:
+            file_size = int(r.headers.get('content-length'))
+            download_task = progress.add_task("    [cyan]Downloading...", total=file_size)
+        except (TypeError, ValueError):
+            file_size = 0
+            download_task = progress.add_task("    [cyan]Downloading...", total=None)
+
+        with open(download_plugin_path, 'wb') as f:
+            for data in r.iter_content(chunk_size=32768):
+                f.write(data)
+                if file_size == 0:
+                    continue
+                progress.update(download_task, advance=len(data))
+
+    console = Console()
+    if file_size == 0:
+        console.print(f"    [not bold][bright_green]Downloaded[bright_magenta]         file [cyan]→ [white]{download_plugin_path}")
+    elif file_size >= 1000000:
+        file_size_data = convert_file_size_down(convert_file_size_down(file_size))
+        console.print("    [not bold][bright_green]Downloaded[bright_magenta] " + (str(file_size_data)).rjust(9) + f" MB [cyan]→ [white]{download_plugin_path}")
+    else:
+        file_size_data = convert_file_size_down(file_size)
+        console.print("    [not bold][bright_green]Downloaded[bright_magenta] " + (str(file_size_data)).rjust(9) + f" KB [cyan]→ [white]{download_plugin_path}")
+
+    plugin_valid = False
+    try:
+        with ZipFile(download_plugin_path, "r") as plugin_jar:
+            try:
+                plugin_jar.open("plugin.yml", "r")
+                plugin_valid = True
+            except KeyError:
+                try:
+                    plugin_jar.open("paper-plugin.yml", "r")
+                    plugin_valid = True
+                except KeyError:
+                    pass
+    except:
+        pass
+    
+    if not plugin_valid:
+        rich_print_error("Error: Downloaded plugin file was not a proper jar-file!")
+        rich_print_error("Removing file...")
+        os.remove(download_plugin_path)
+        return None
+
+    if config_values.connection == "sftp":
+        sftp_session = sftp_create_connection()
+        sftp_upload_file(sftp_session, download_plugin_path, relative_path)
+    elif config_values.connection == "ftp":
+        ftp_session = ftp_create_connection()
+        ftp_upload_file(ftp_session, download_plugin_path, relative_path)
+
+    if config_values.connection != "local":
+        remove_temp_plugin_folder()
+        
+    return None

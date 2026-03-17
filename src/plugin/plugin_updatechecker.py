@@ -16,7 +16,7 @@ from zipfile import ZipFile
 from src.handlers.handle_config import config_value
 from src.handlers.handle_sftp import sftp_create_connection, sftp_download_file, sftp_validate_file_attributes, sftp_list_all
 from src.handlers.handle_ftp import ftp_create_connection, ftp_download_file, ftp_validate_file_attributes, ftp_list_all
-from src.plugin.plugin_downloader import get_specific_plugin_spiget, get_download_path
+from src.plugin.plugin_downloader import get_specific_plugin_spiget, get_download_path, download_custom_plugin
 from src.utils.console_output import rich_print_error
 from src.utils.utilities import api_do_request, create_temp_plugin_folder, remove_temp_plugin_folder
 from src.platforms.github_handler import get_github_plugin_version, download_github_plugin
@@ -87,11 +87,12 @@ def get_plugin_file_name(plugin_full_name: str) -> str:
     Finds the full plugin name of the given string
     Example LuckPerms-5.4.30.jar -> Luckperms
 
-    :param plugin_full_name: Full filename of plugin
+    :param plugin_full_name: Full filename of plugin (can be a relative path)
 
     :returns: Full plugin name
     """
-    plugin_full_name2 = plugin_full_name
+    import os
+    plugin_full_name2 = os.path.basename(plugin_full_name)
     # find number.jar
     plugin_file_version = re.search(r'([\d.]+[.jar]+)', plugin_full_name2)
     try:
@@ -111,14 +112,17 @@ def get_plugin_file_version(plugin_full_name: str) -> str:
     """
     Gets the version of the plugin
 
-    :param plugin_full_name: Full filename of plugin
+    :param plugin_full_name: Full filename of plugin (can be relative path)
 
     :returns: Version of plugin as string
     """
-    plugin_file_version = re.search(r'([\d.]+[.jar]+)', plugin_full_name)
+    import os
+    plugin_basename = os.path.basename(plugin_full_name)
+    plugin_file_version = re.search(r'([\d.]+[.jar]+)', plugin_basename)
     plugin_file_version = plugin_file_version.group()
     plugin_file_version = plugin_file_version.replace('.jar', '')
     if plugin_file_version.endswith('.'):
+        # Pass the full relative path to egg_cracking_jar so it can locate the nested file
         plugin_file_name, plugin_file_version = egg_cracking_jar(plugin_full_name)
     return plugin_file_version
 
@@ -131,12 +135,13 @@ def get_plugin_name_version_from_strict_regex(plugin_full_name: str) -> str:
     Finds the full version of the plugin file
     Example Dynmap-v3.7.3-beta-8.jar -> v3.7.3-beta-8
 
-    :param plugin_full_name: Full filename of plugin
+    :param plugin_full_name: Full filename of plugin (can be a relative path)
 
     :returns: Full plugin name
     :returns: Full plugin version
     """
-    plugin_full_name2 = plugin_full_name
+    import os
+    plugin_full_name2 = os.path.basename(plugin_full_name)
     # find Plugin name as first word
     plugin_name_only = re.search(r'(^[\w]+)', plugin_full_name2)
     try:
@@ -294,28 +299,44 @@ def egg_cracking_jar(plugin_file_name: str) -> str:
     return plugin_name, plugin_version
 
 
-def check_update_available_installed_plugins(input_selected_object: str, config_values: config_value) -> str:
+from src.handlers.handle_custom_plugins import get_custom_plugin, add_custom_plugin
+from src.utils.url_parser import parse_and_verify_url
+
+def check_update_available_installed_plugins(input_selected_object: str, config_values: config_value, interactive_mode: bool = False) -> str:
     """
     Gets installed plugins and checks it against the apis if there are updates for the plugins available
 
     :param input_selected_object: Command line input (default: all)
     :param config_values: Config values from config file
+    :param interactive_mode: Whether to prompt for unknown plugins
 
     :returns: Count of plugins, Count of plugins with available updates
     """
+    print(f"Debug: check_update_available_installed_plugins started for {input_selected_object}")
     Plugin.create_plugin_list()
+    plugin_list = []
     match config_values.connection:
         case "sftp":
             connection = sftp_create_connection()
-            plugin_list = sftp_list_all(connection)
+            plugin_list = sftp_list_all(connection) or []
         case "ftp":
             connection = ftp_create_connection()
-            plugin_list = ftp_list_all(connection)
+            plugin_list = ftp_list_all(connection) or []
         case _:
             plugin_folder_path = config_values.path_to_plugin_folder
-            plugin_list = os.listdir(plugin_folder_path)
+            if plugin_folder_path.is_dir():
+                # Search recursively for .jar files
+                plugin_list = [
+                    str(p.relative_to(plugin_folder_path)).replace("\\", "/") 
+                    for p in plugin_folder_path.rglob("*.jar")
+                ]
+            else:
+                plugin_list = []
 
+    print(f"Debug: Found {len(plugin_list)} items to check.")
     plugin_count = plugins_with_udpates = 0
+    plugins_to_prompt = []
+    
     # create simple progress bar from rich
     for plugin_file in track(plugin_list, description="[cyan]Checking...", transient=True, style="bright_yellow"):
         plugin_attributes = True
@@ -344,44 +365,118 @@ def check_update_available_installed_plugins(input_selected_object: str, config_
                 continue
 
         plugin_file_version = get_plugin_file_version(plugin_file)
-        # check repository of plugin
-        plugin_spigot_id = search_plugin_spiget(plugin_file, plugin_file_name, plugin_file_version) # plugin_spigot_id isn't needed
         
-        # If not found on Spiget, try other platforms
-        if plugin_spigot_id is None:
-            # Check if plugin was added to list (if not, it wasn't found on any platform yet)
-            try:
-                if plugin_file not in INSTALLEDPLUGINLIST[-1].plugin_file_name:
-                    should_check_other_platforms = True
-                else:
-                    should_check_other_platforms = False
-            except IndexError:
-                should_check_other_platforms = True
+        # Check custom-plugins.yaml
+        custom_data = get_custom_plugin(plugin_file_name)
+        plugin_handled = False
+        if custom_data:
+            repo = custom_data.get("repository")
+            r_data = custom_data.get("repository_data", [])
+            if repo == "modrinth":
+                search_plugin_modrinth(plugin_file, plugin_file_name, plugin_file_version, manual_repo_data=r_data)
+                plugin_handled = True
+            elif repo == "github":
+                search_plugin_github(plugin_file, plugin_file_name, plugin_file_version, manual_repo_data=r_data)
+                plugin_handled = True
+            elif repo == "spigot":
+                search_plugin_spiget(plugin_file, plugin_file_name, plugin_file_version)
+                plugin_handled = True
+            elif repo == "custom":
+                # Direct URL handled specially
+                Plugin.add_to_plugin_list(plugin_file, plugin_file_name, plugin_file_version, 'Unknown', False, 'custom', r_data)
+                plugin_handled = True
                 
-            if should_check_other_platforms:
-                # Try Modrinth first (has file hash lookup)
-                search_plugin_modrinth(plugin_file, plugin_file_name, plugin_file_version)
-                
-                # If still not found, try GitHub (limited matching)
+        if not plugin_handled:
+            # check repository of plugin
+            plugin_spigot_id = search_plugin_spiget(plugin_file, plugin_file_name, plugin_file_version)
+            
+            # If not found on Spiget, try other platforms
+            if plugin_spigot_id is None:
+                # Check if plugin was added to list (if not, it wasn't found on any platform yet)
                 try:
                     if plugin_file not in INSTALLEDPLUGINLIST[-1].plugin_file_name:
-                        search_plugin_github(plugin_file, plugin_file_name, plugin_file_version)
+                        should_check_other_platforms = True
+                    else:
+                        should_check_other_platforms = False
                 except IndexError:
-                    search_plugin_github(plugin_file, plugin_file_name, plugin_file_version)
+                    should_check_other_platforms = True
+                    
+                if should_check_other_platforms:
+                    # Try Modrinth first (has file hash lookup)
+                    search_plugin_modrinth(plugin_file, plugin_file_name, plugin_file_version)
+                    
+                    # If still not found, try GitHub (limited matching)
+                    try:
+                        if plugin_file not in INSTALLEDPLUGINLIST[-1].plugin_file_name:
+                            search_plugin_github(plugin_file, plugin_file_name, plugin_file_version)
+                    except IndexError:
+                        search_plugin_github(plugin_file, plugin_file_name, plugin_file_version)
 
-        # plugin wasn't found and not added to global plugin list so add
+        # check if plugin was found at all
+        found_in_list = False
         try:
-            if plugin_file not in INSTALLEDPLUGINLIST[-1].plugin_file_name:
-                Plugin.add_to_plugin_list(plugin_file, plugin_file_name, plugin_file_version, 'N/A', False, 'N/A', ())
+            if plugin_file in INSTALLEDPLUGINLIST[-1].plugin_file_name:
+                found_in_list = True
         except IndexError:
+            pass
+            
+        if not found_in_list:
             Plugin.add_to_plugin_list(plugin_file, plugin_file_name, plugin_file_version, 'N/A', False, 'N/A', ())
+            plugins_to_prompt.append((plugin_file, plugin_file_name, plugin_file_version))
+        else:
+            # Plugin was found. Check if the remote source has an *older* version
+            latest_version = INSTALLEDPLUGINLIST[-1].plugin_latest_version
+            if latest_version != 'N/A' and latest_version != 'Unknown':
+                try:
+                    # if compare_plugin_version(latest_version, plugin_file_version) -> True means plugin_file_version is outdated compared to latest_version
+                    # to check if latest_version is older than plugin_file_version, we flip arguments
+                    if compare_plugin_version(plugin_file_version, latest_version):
+                        plugins_to_prompt.append((plugin_file, plugin_file_name, plugin_file_version))
+                        # remove the last added plugin so we can re-add it if user provides a new url
+                        INSTALLEDPLUGINLIST.pop()
+                        # Add it back temporarily as N/A in case user skips
+                        Plugin.add_to_plugin_list(plugin_file, plugin_file_name, plugin_file_version, 'N/A', False, 'N/A', ())
+                except:
+                    pass
+
         if INSTALLEDPLUGINLIST[-1].plugin_is_outdated == True:
             plugins_with_udpates += 1
         plugin_count += 1
+
+    # Post-Check Prompts
+    if interactive_mode and plugins_to_prompt:
+        rich_console = Console()
+        for p_file, p_name, p_version in plugins_to_prompt:
+            rich_console.print(f"\n[bright_yellow]Plugin '{p_name}' could not be found automatically, or its source is outdated.")
+            url = input(f"Enter a URL to its Spigot, Modrinth, GitHub page, or a direct download link (or press Enter to skip): ").strip()
+            if url:
+                result = parse_and_verify_url(url)
+                if result:
+                    repo, r_data, latest_v = result
+                    add_custom_plugin(p_name, repo, r_data)
+                    rich_console.print(f"[bright_green]Successfully verified and saved custom source for '{p_name}'!")
+                    
+                    # Remove the old entry from list
+                    for i, plugin in enumerate(INSTALLEDPLUGINLIST):
+                        if plugin.plugin_file_name == p_file:
+                            INSTALLEDPLUGINLIST.pop(i)
+                            break
+                    
+                    is_outdated = False
+                    if latest_v != "Unknown":
+                        try:
+                            is_outdated = compare_plugin_version(latest_v, p_version)
+                        except:
+                            pass
+                    
+                    Plugin.add_to_plugin_list(p_file, p_name, p_version, latest_v, is_outdated, repo, r_data)
+                    if is_outdated:
+                        plugins_with_udpates += 1
+
     return plugin_count, plugins_with_udpates
 
 
-def check_installed_plugins(input_selected_object : str="all", input_parameter : str=None) -> None:
+def check_installed_plugins(input_selected_object : str="all", input_parameter : str=None, interactive_mode : bool=False) -> None:
     """
     Prints table overview of installed plugins with versions and available updates
 
@@ -391,7 +486,7 @@ def check_installed_plugins(input_selected_object : str="all", input_parameter :
     :returns: None
     """
     config_values = config_value()
-    plugin_count, plugins_with_udpates = check_update_available_installed_plugins(input_selected_object, config_values)
+    plugin_count, plugins_with_udpates = check_update_available_installed_plugins(input_selected_object, config_values, interactive_mode)
 
     # print rich table of found plugins and result
     rich_table = Table(box=None)
@@ -427,15 +522,40 @@ def check_installed_plugins(input_selected_object : str="all", input_parameter :
         )
     else:
         rich_console.print(f"[bright_green]All found plugins are on the newest version!")
+
+    # Manual Override Loop
+    if interactive_mode and input_selected_object in ["all", "*"]:
+        override = input("\nWould you like to override any download sources by providing an updated URL? [y/n] ").strip().lower()
+        if override == 'y':
+            for plugin in INSTALLEDPLUGINLIST:
+                rich_console.print(f"\n[bright_magenta]{plugin.plugin_name} [white](Current source: {plugin.plugin_repository})")
+                new_url = input("Enter an updated URL, or press Enter to keep current: ").strip()
+                if new_url:
+                    result = parse_and_verify_url(new_url)
+                    if result:
+                        repo, r_data, latest_v = result
+                        add_custom_plugin(plugin.plugin_name, repo, r_data)
+                        rich_console.print(f"[bright_green]Updated source for '{plugin.plugin_name}'!")
+                        
+                        # Update the plugin object in the list
+                        plugin.plugin_repository = repo
+                        plugin.plugin_repository_data = r_data
+                        plugin.plugin_latest_version = latest_v
+                        try:
+                            if latest_v != "Unknown":
+                                plugin.plugin_is_outdated = compare_plugin_version(latest_v, plugin.plugin_file_version)
+                        except:
+                            pass
     return None
 
 
-def update_installed_plugins(input_selected_object : str="all", no_confirmation : bool=False) -> None:
+def update_installed_plugins(input_selected_object : str="all", no_confirmation : bool=False, interactive_mode: bool=False) -> None:
     """
     Checks if a plugin list exists and if so updates the selected plugins if there is an update available
 
     :param input_selected_object: Plugin name to update (use 'all' or '*' for everything)
     :param no_confirmation: Don't ask for confirmation if pluGET was called with param: --no-confirmation
+    :param interactive_mode: Whether to prompt for unknown plugins
 
     :returns: None
     """
@@ -449,13 +569,13 @@ def update_installed_plugins(input_selected_object : str="all", no_confirmation 
     # if INSTALLEDPLUGINLIST was not previously filled by 'check' command call the command to fill plugin list
     try:
         if len(INSTALLEDPLUGINLIST) == 0:
-            check_update_available_installed_plugins(input_selected_object, config_values)
+            check_update_available_installed_plugins(input_selected_object, config_values, interactive_mode)
     except NameError:
-        check_update_available_installed_plugins(input_selected_object, config_values)
+        check_update_available_installed_plugins(input_selected_object, config_values, interactive_mode)
 
     # if argument 'all' was given recheck all plugins to avoid having only a few plugins from previously cached checks
     if input_selected_object == "all" or input_selected_object == "*":
-        check_update_available_installed_plugins(input_selected_object, config_values)
+        check_update_available_installed_plugins(input_selected_object, config_values, interactive_mode)
 
     # skip confirmation message if pluGET was called with --no-confirmation
     if no_confirmation == False:
@@ -485,13 +605,15 @@ def update_installed_plugins(input_selected_object : str="all", no_confirmation 
 
         plugins_updated += 1
         plugin_path = get_download_path(config_values)
+        relative_path = os.path.dirname(plugin.plugin_file_name)
+        
         match config_values.connection:
             # local plugin folder
             case "local":
                 match (plugin.plugin_repository):
                     case "spigot":
                         try:
-                            get_specific_plugin_spiget(plugin.plugin_repository_data[0])
+                            get_specific_plugin_spiget(plugin.plugin_repository_data[0], relative_path=relative_path)
                         except HTTPError as err:
                             rich_print_error(f"HTTPError: {err.code} - {err.reason}")
                             plugins_updated -= 1
@@ -503,7 +625,7 @@ def update_installed_plugins(input_selected_object : str="all", no_confirmation 
                     
                     case "github":
                         try:
-                            download_github_plugin(plugin.plugin_repository_data[0], plugin.plugin_name)
+                            download_github_plugin(plugin.plugin_repository_data[0], plugin.plugin_name, relative_path=relative_path)
                         except Exception as err:
                             rich_print_error(f"GitHub Error: {err}")
                             plugins_updated -= 1
@@ -512,9 +634,16 @@ def update_installed_plugins(input_selected_object : str="all", no_confirmation 
                         try:
                             # plugin_repository_data[0] = project_id, [1] = featured_only
                             featured_only = plugin.plugin_repository_data[1] if len(plugin.plugin_repository_data) > 1 else False
-                            download_modrinth_plugin(plugin.plugin_repository_data[0], featured_only)
+                            download_modrinth_plugin(plugin.plugin_repository_data[0], featured_only, relative_path=relative_path)
                         except Exception as err:
                             rich_print_error(f"Modrinth Error: {err}")
+                            plugins_updated -= 1
+                            
+                    case "custom":
+                        try:
+                            download_custom_plugin(plugin.plugin_repository_data[0], plugin.plugin_name, relative_path=relative_path)
+                        except Exception as err:
+                            rich_print_error(f"Custom Download Error: {err}")
                             plugins_updated -= 1
 
                     case _:
@@ -535,11 +664,11 @@ def update_installed_plugins(input_selected_object : str="all", no_confirmation 
 
             # plugin folder is on sftp or ftp server
             case _:
-                plugin_path = f"{plugin_path}/{plugin.plugin_file_name}"
+                full_plugin_path = f"{plugin_path}/{plugin.plugin_file_name}"
                 match (plugin.plugin_repository):
                     case "spigot":
                         try:
-                            get_specific_plugin_spiget(plugin.plugin_repository_data[0])
+                            get_specific_plugin_spiget(plugin.plugin_repository_data[0], relative_path=relative_path)
                         except HTTPError as err:
                             rich_print_error(f"HTTPError: {err.code} - {err.reason}")
                             plugins_updated -= 1
@@ -551,7 +680,7 @@ def update_installed_plugins(input_selected_object : str="all", no_confirmation 
                     
                     case "github":
                         try:
-                            download_github_plugin(plugin.plugin_repository_data[0], plugin.plugin_name)
+                            download_github_plugin(plugin.plugin_repository_data[0], plugin.plugin_name, relative_path=relative_path)
                         except Exception as err:
                             rich_print_error(f"GitHub Error: {err}")
                             plugins_updated -= 1
@@ -560,9 +689,16 @@ def update_installed_plugins(input_selected_object : str="all", no_confirmation 
                         try:
                             # plugin_repository_data[0] = project_id, [1] = featured_only
                             featured_only = plugin.plugin_repository_data[1] if len(plugin.plugin_repository_data) > 1 else False
-                            download_modrinth_plugin(plugin.plugin_repository_data[0], featured_only)
+                            download_modrinth_plugin(plugin.plugin_repository_data[0], featured_only, relative_path=relative_path)
                         except Exception as err:
                             rich_print_error(f"Modrinth Error: {err}")
+                            plugins_updated -= 1
+                            
+                    case "custom":
+                        try:
+                            download_custom_plugin(plugin.plugin_repository_data[0], plugin.plugin_name, relative_path=relative_path)
+                        except Exception as err:
+                            rich_print_error(f"Custom Download Error: {err}")
                             plugins_updated -= 1
 
                     case _:
@@ -573,7 +709,7 @@ def update_installed_plugins(input_selected_object : str="all", no_confirmation 
                     match config_values.connection:
                         case "sftp":
                             try:
-                                connection.remove(plugin_path)
+                                connection.remove(full_plugin_path)
                                 rich_console.print(
                                     "    [not bold][bright_green]Deleted old plugin file [cyan]→ [white]" + 
                                     f"{plugin.plugin_file_name}"
@@ -582,7 +718,7 @@ def update_installed_plugins(input_selected_object : str="all", no_confirmation 
                                 rich_print_error("Error: Old plugin file couldn't be deleted")
                         case "ftp":
                             try:
-                                connection.delete(plugin_path)
+                                connection.delete(full_plugin_path)
                                 rich_console.print(
                                     "    [not bold][bright_green]Deleted old plugin file [cyan]→ [white]" + 
                                     f"{plugin.plugin_file_name}"
@@ -704,16 +840,43 @@ def search_plugin_spiget(plugin_file: str, plugin_file_name: str, plugin_file_ve
     return None
 
 
-def search_plugin_modrinth(plugin_file: str, plugin_file_name: str, plugin_file_version: str) -> str:
+def search_plugin_modrinth(plugin_file: str, plugin_file_name: str, plugin_file_version: str, manual_repo_data: list = None) -> str:
     """
-    Search the Modrinth API for the installed plugin and add it to the installed plugin list
-    
+    Search Modrinth for the installed plugin and add it to the installed plugin list
+
     :param plugin_file: Full file name of plugin
     :param plugin_file_name: Name of plugin file
     :param plugin_file_version: Version of plugin file
-    
-    :returns: Project ID of Modrinth Plugin or None
+    :param manual_repo_data: Optional manual repository data [project_id, featured_only]
+
+    :returns: Project ID of Modrinth project or None
     """
+    if manual_repo_data:
+        project_id = manual_repo_data[0]
+        featured_only = manual_repo_data[1] if len(manual_repo_data) > 1 else True
+        try:
+            plugin_latest_version = get_modrinth_plugin_version(project_id, featured_only=featured_only)
+            if plugin_latest_version:
+                plugin_is_outdated = False
+                try:
+                    plugin_is_outdated = compare_plugin_version(plugin_latest_version, plugin_file_version)
+                except:
+                    if plugin_latest_version != plugin_file_version:
+                        plugin_is_outdated = True
+
+                Plugin.add_to_plugin_list(
+                    plugin_file,
+                    plugin_file_name,
+                    plugin_file_version,
+                    plugin_latest_version,
+                    plugin_is_outdated,
+                    "modrinth",
+                    [project_id, featured_only]
+                )
+                return project_id
+        except Exception:
+            pass
+
     config_values = config_value()
     
     # First try: Use file hash lookup (most accurate method)
@@ -792,7 +955,7 @@ def search_plugin_modrinth(plugin_file: str, plugin_file_name: str, plugin_file_
     return None
 
 
-def search_plugin_github(plugin_file: str, plugin_file_name: str, plugin_file_version: str) -> str:
+def search_plugin_github(plugin_file: str, plugin_file_name: str, plugin_file_version: str, manual_repo_data: list = None) -> str:
     """
     Search GitHub for the installed plugin and add it to the installed plugin list
     This is a basic implementation - GitHub doesn't have plugin-specific search
@@ -800,9 +963,34 @@ def search_plugin_github(plugin_file: str, plugin_file_name: str, plugin_file_ve
     :param plugin_file: Full file name of plugin
     :param plugin_file_name: Name of plugin file
     :param plugin_file_version: Version of plugin file
+    :param manual_repo_data: Optional manual repository data [repo_full_name]
     
     :returns: Repository path of GitHub repo or None
     """
+    if manual_repo_data:
+        repo_full_name = manual_repo_data[0]
+        try:
+            plugin_latest_version = get_github_plugin_version(repo_full_name)
+            if plugin_latest_version:
+                plugin_is_outdated = False
+                try:
+                    plugin_is_outdated = compare_plugin_version(plugin_latest_version, plugin_file_version)
+                except:
+                    if plugin_latest_version != plugin_file_version:
+                        plugin_is_outdated = True
+                
+                Plugin.add_to_plugin_list(
+                    plugin_file,
+                    plugin_file_name,
+                    plugin_file_version,
+                    plugin_latest_version,
+                    plugin_is_outdated,
+                    "github",
+                    [repo_full_name]
+                )
+                return repo_full_name
+        except Exception:
+            pass
     # Search for repositories with the plugin name
     url = f"https://api.github.com/search/repositories?q={plugin_file_name}+language:java+spigot&sort=stars&order=desc"
     search_results = api_do_request(url)

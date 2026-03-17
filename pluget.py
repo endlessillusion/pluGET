@@ -9,7 +9,7 @@ import sys
 import argparse
 from typing import Optional, Dict, Any
 
-from src.handlers.handle_config import check_config, validate_config
+from src.handlers.handle_config import check_config, validate_config, ConfigValue
 from src.utils.console_output import (
     rename_console_title,
     clear_console,
@@ -40,7 +40,12 @@ def main() -> None:
     parser.add_argument(
         "object", help="Object/Plugin Name", nargs="?", default=None
     )
-    parser.add_argument("version", help="Version", nargs="?", default=None)
+    parser.add_argument(
+        "version", help="Version", nargs="?", default=None
+    )
+    parser.add_argument(
+        "--config", "-c", help="Path to a custom config file", default="pluGET_config.yaml"
+    )
     parser.add_argument(
         "--no-confirmation",
         action="store_true",
@@ -51,11 +56,24 @@ def main() -> None:
     args_namespace = parser.parse_args()
     args: Dict[str, Any] = vars(args_namespace)
 
-    rename_console_title()
+    print(f"Debug: Setting config path to: {args['config']}")
+    ConfigValue.set_config_path(args["config"])
+
+    print("Debug: Checking config...")
     check_config()
+
+    # Initialize the singleton instance with the new path
+    ConfigValue.get_instance()
+
+    print("Debug: Renaming console title...")
+    rename_console_title()
+    print("Debug: Validating config...")
     validate_config()
+    print("Debug: Testing Spiget API...")
     api_test_spiget()
+    print("Debug: Checking requirements...")
     check_requirements()
+    print("Debug: Requirements checked.")
 
     mode: Optional[str] = args.get("mode")
     obj: Optional[str] = args.get("object")

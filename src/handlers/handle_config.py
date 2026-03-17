@@ -9,7 +9,15 @@ import sys
 from pathlib import Path
 from typing import Any, Dict, List, Tuple, Union, Optional
 
-import ruamel.yaml
+try:
+    from ruamel.yaml import YAML
+except ImportError:
+    try:
+        from ruamel_yaml import YAML
+    except ImportError:
+        print("Error: ruamel.yaml not found. Please install it with: pip install ruamel.yaml")
+        sys.exit(1)
+
 from rich.console import Console
 
 
@@ -29,12 +37,37 @@ class ConfigValue:
         remote_seperate_download_path (bool): Whether to use a separate download path remotely.
         remote_path_to_seperate_download_path (str): The separate remote download path.
         remote_plugin_folder_on_server (str): Path to plugins on the remote server.
+        github_token (Optional[str]): GitHub Personal Access Token for higher rate limits.
     """
+
+    _config_path: Path = Path("pluGET_config.yaml")
+    _instance: Optional['ConfigValue'] = None
+
+    @classmethod
+    def set_config_path(cls, path: Union[str, Path]) -> None:
+        """Sets the configuration file path globally and resets the instance."""
+        cls._config_path = Path(path)
+        cls._instance = None
+
+    @classmethod
+    def get_config_path(cls) -> Path:
+        """Returns the current configuration file path."""
+        return cls._config_path
+
+    @classmethod
+    def get_instance(cls) -> 'ConfigValue':
+        """Returns the singleton instance of ConfigValue."""
+        if cls._instance is None:
+            cls._instance = cls()
+        return cls._instance
 
     def __init__(self) -> None:
         """Initializes ConfigValue by loading data from the YAML file."""
-        yaml = ruamel.yaml.YAML()
-        config_path = Path("pluGET_config.yaml")
+        # Note: In a true singleton, we might want to prevent direct instantiation,
+        # but for this refactor, we'll keep it simple.
+        yaml = YAML()
+        config_path = self.get_config_path()
+        print(f"Debug: ConfigValue loading from {config_path}")
         
         if not config_path.exists():
             # Fallback or error handling if file doesn't exist when class is instantiated
@@ -44,9 +77,15 @@ class ConfigValue:
         try:
             with config_path.open("r", encoding="utf-8") as config_file:
                 data: Dict[str, Any] = yaml.load(config_file)
-        except (OSError, ruamel.yaml.YAMLError) as e:
+        except (OSError, Exception) as e:
             print(f"Critical Error: Could not read config file: {e}")
             sys.exit(1)
+
+        self.github_token: Optional[str] = None
+        if "General" in data and "GitHubToken" in data["General"]:
+            token = str(data["General"]["GitHubToken"])
+            if token and token.lower() != "none" and token != "PASTE_TOKEN_HERE":
+                self.github_token = token
 
         self.connection: str = str(data["Connection"]).lower()
         self.path_to_plugin_folder: Path = Path(data["Local"]["PathToPluginFolder"])
@@ -74,16 +113,19 @@ class ConfigValue:
 
 
 # Backward compatibility alias if other files import 'config_value'
-config_value = ConfigValue
+def config_value() -> ConfigValue:
+    """Returns the singleton ConfigValue instance."""
+    return ConfigValue.get_instance()
 
 
 def check_config() -> None:
     """Checks if the config file exists.
 
-    If 'pluGET_config.yaml' does not exist in the current directory,
+    If the configuration file does not exist in the current directory,
     it creates a new default configuration and exits the program.
     """
-    if not os.path.isfile("pluGET_config.yaml"):
+    config_path = ConfigValue.get_config_path()
+    if not config_path.is_file():
         create_config()
     return None
 
@@ -91,14 +133,20 @@ def check_config() -> None:
 def create_config() -> None:
     """Creates the YAML config file with default values and exits the program.
     
-    This function writes the default 'pluGET_config.yaml' to the disk
+    This function writes the default configuration to the disk
     and prompts the user to edit it before restarting.
     """
+    config_path = ConfigValue.get_config_path()
     configuration = """\
 #
 # Configuration File for pluGET
 # https://www.github.com/Neocky/pluGET 
 #
+
+    General:
+  # GitHub Personal Access Token to increase API rate limits (highly recommended)
+  # Create one at: https://github.com/settings/tokens (no scopes required for public data)
+        GitHubToken: PASTE_TOKEN_HERE
 
 # What should be used for the connection (local, sftp, ftp)
     Connection: local
@@ -122,17 +170,17 @@ def create_config() -> None:
   # Change the path below if the plugin folder path is different on the SFTP/FTP server (Change only if you know what you are doing)
         PluginFolderOnServer: /plugins
     """
-    yaml = ruamel.yaml.YAML()
+    yaml = YAML()
     code = yaml.load(configuration)
     
     try:
-        with open("pluGET_config.yaml", "w", encoding="utf-8") as config_file:
+        with open(config_path, "w", encoding="utf-8") as config_file:
             yaml.dump(code, config_file)
     except OSError as e:
         print(f"Error creating config file: {e}")
         sys.exit(1)
 
-    config_file_path = os.path.abspath("pluGET_config.yaml")
+    config_file_path = os.path.abspath(config_path)
     print(f"Path of config file: {config_file_path}")
     print("Config created. Edit config before executing again!")
     input("Press any key + enter to exit...")
@@ -150,7 +198,7 @@ def validate_config() -> None:
     
     # Load config logic
     try:
-        config = ConfigValue()
+        config = config_value()
     except Exception:
         # ConfigValue handles its own exit on failure usually
         return
